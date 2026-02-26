@@ -41,7 +41,7 @@ const isDevelopment = process.env.NODE_ENV !== 'production';
 
 const generalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: isDevelopment ? 1000 : 100, // More lenient in development
+  max: 10, // More lenient in development
   message: 'Too many requests from this IP, please try again later.',
   standardHeaders: true,
   legacyHeaders: false
@@ -55,11 +55,13 @@ app.use(generalLimiter);
 const authRoutes = require('./routes/auth');
 const userRoutes = require('./routes/users');
 const fraudRoutes = require('./routes/fraud');
+const adminRoutes = require('./routes/admin');
 
 // Use routes (rate limiting applied in route files for granular control)
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/fraud', fraudRoutes);
+app.use('/api/admin', adminRoutes);
 
 // Health check
 app.get('/api/health', (req, res) => {

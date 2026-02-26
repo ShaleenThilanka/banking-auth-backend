@@ -7,9 +7,7 @@ const { getGeolocationData } = require('../utils/geolocation');
 const Logger = require('../utils/logger');
 
 class FraudDetectionService {
-  /**
-   * Main fraud detection method
-   */
+
   async detectFraud(userId, ipAddress, userAgent, success) {
     try {
       // Get geolocation data

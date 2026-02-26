@@ -10,12 +10,10 @@ const { auditLog } = require('../utils/auditLogger');
 const Logger = require('../utils/logger');
 
 class AuthService {
-  /**
-   * Register a new user
-   */
+
   async register(email, password, phoneNumber, ipAddress, userAgent) {
     try {
-      // Check if user exists
+
       const userExists = await pool.query(
         'SELECT id FROM users WHERE email = ?',
         [email]
@@ -37,7 +35,6 @@ class AuthService {
         issuer: 'Secure Banking System'
       });
 
-      // Insert user
       const result = await pool.query(
         `INSERT INTO users (email, password_hash, mfa_secret, phone_number) 
          VALUES (?, ?, ?, ?)`,
@@ -172,21 +169,24 @@ class AuthService {
   }
 
   /**
-   * Verify MFA code
+   * Verify MFA code (with OTP lockout: 10 min first time, then until admin)
    */
   async verifyMFA(tempToken, mfaCode, ipAddress, userAgent) {
+    const MAX_MFA_ATTEMPTS = 5;
+    const FIRST_LOCK_MINUTES = 10;
+
     try {
       // Verify temp token
       const decoded = jwt.verify(tempToken, process.env.JWT_SECRET);
-      
+
       // Verify IP address matches
       if (decoded.ipAddress !== ipAddress) {
-        await auditLog(decoded.userId, 'MFA_VERIFICATION_FAILED', 'auth', decoded.userId, 
+        await auditLog(decoded.userId, 'MFA_VERIFICATION_FAILED', 'auth', decoded.userId,
           ipAddress, userAgent, { reason: 'IP address mismatch' }, 403);
         throw new Error('Security verification failed');
       }
 
-      // Get user
+      // Get user (include MFA lock fields)
       const userResult = await pool.query(
         'SELECT * FROM users WHERE id = ?',
         [decoded.userId]
@@ -198,23 +198,81 @@ class AuthService {
 
       const user = userResult.rows[0];
 
-      // Verify MFA code
+      // ---- MFA lockout check: require admin unlock if previously locked ----
+      if (user.mfa_requires_admin_unlock) {
+        await auditLog(user.id, 'MFA_VERIFICATION_FAILED', 'auth', user.id,
+          ipAddress, userAgent, { reason: 'Account locked by admin policy' }, 403);
+        throw new Error('Account locked due to multiple wrong OTP attempts. Please contact administrator to unlock.');
+      }
+
+      // ---- MFA lockout check: first-time lock (10 minutes) ----
+      const now = new Date();
+      const mfaLockedUntil = user.mfa_locked_until ? new Date(user.mfa_locked_until) : null;
+      if (mfaLockedUntil && mfaLockedUntil > now) {
+        await auditLog(user.id, 'MFA_VERIFICATION_FAILED', 'auth', user.id,
+          ipAddress, userAgent, { reason: 'MFA temporarily locked' }, 403);
+        throw new Error('Too many wrong OTP attempts. Try again after 10 minutes.');
+      }
+
+      // If lock expired (first time), clear lock fields so they can try again
+      if (mfaLockedUntil && mfaLockedUntil <= now && (user.mfa_lock_count || 0) === 1) {
+        await pool.query(
+          'UPDATE users SET mfa_locked_until = NULL, mfa_failed_attempts = 0 WHERE id = ?',
+          [user.id]
+        );
+      }
+
+      // Verify MFA code (TOTP)
       const verified = speakeasy.totp.verify({
         secret: user.mfa_secret,
         encoding: 'base32',
         token: mfaCode,
-        window: 1 // Allow 1 time step tolerance
+        window: 1
       });
 
       if (!verified) {
-        await auditLog(user.id, 'MFA_VERIFICATION_FAILED', 'auth', user.id, 
-          ipAddress, userAgent, { reason: 'Invalid MFA code' }, 401);
+        const newMfaAttempts = (user.mfa_failed_attempts || 0) + 1;
+        const mfaLockCount = user.mfa_lock_count || 0;
+
+        if (newMfaAttempts >= MAX_MFA_ATTEMPTS) {
+          // First time: lock for 10 minutes
+          if (mfaLockCount === 0) {
+            const lockUntil = new Date(Date.now() + FIRST_LOCK_MINUTES * 60 * 1000);
+            await pool.query(
+              'UPDATE users SET mfa_failed_attempts = ?, mfa_locked_until = ?, mfa_lock_count = 1 WHERE id = ?',
+              [newMfaAttempts, lockUntil, user.id]
+            );
+            await auditLog(user.id, 'MFA_LOCKED_10MIN', 'auth', user.id, ipAddress, userAgent,
+              { reason: 'Too many wrong OTP', lockMinutes: FIRST_LOCK_MINUTES }, 403);
+            throw new Error('Too many wrong OTP attempts. Account locked for 10 minutes.');
+          } else {
+            // Next time: lock until admin unlocks
+            await pool.query(
+              'UPDATE users SET mfa_failed_attempts = ?, mfa_requires_admin_unlock = TRUE, mfa_locked_until = NULL WHERE id = ?',
+              [newMfaAttempts, user.id]
+            );
+            await auditLog(user.id, 'MFA_LOCKED_UNTIL_ADMIN', 'auth', user.id, ipAddress, userAgent,
+              { reason: 'Repeated wrong OTP after first lock' }, 403);
+            throw new Error('Account locked due to repeated wrong OTP. Contact administrator to unlock.');
+          }
+        }
+
+        await pool.query(
+          'UPDATE users SET mfa_failed_attempts = ? WHERE id = ?',
+          [newMfaAttempts, user.id]
+        );
+        await auditLog(user.id, 'MFA_VERIFICATION_FAILED', 'auth', user.id,
+          ipAddress, userAgent, { reason: 'Invalid MFA code', attempts: newMfaAttempts }, 401);
         throw new Error('Invalid MFA code');
       }
 
-      // Generate final token
-      const token = this.generateToken(user);
+      // Success: reset MFA failed attempts
+      await pool.query(
+        'UPDATE users SET mfa_failed_attempts = 0, mfa_locked_until = NULL WHERE id = ?',
+        [user.id]
+      );
 
+      const token = this.generateToken(user);
       await auditLog(user.id, 'MFA_VERIFICATION_SUCCESS', 'auth', user.id, ipAddress, userAgent);
 
       return {
